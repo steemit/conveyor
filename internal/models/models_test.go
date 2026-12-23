@@ -1,6 +1,7 @@
 package models
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -82,7 +83,7 @@ func TestUserTag_SoftDelete_Manual(t *testing.T) {
 
 	// Verify it shows as active (DeletedAt IS NULL).
 	var active []UserTag
-	db.Where("uid = ? AND deleted_at IS NULL", "alice").Find(&active)
+	db.Where("uid = ? AND "+ColDeletedAt+" IS NULL", "alice").Find(&active)
 	if len(active) != 1 {
 		t.Fatalf("expected 1 active tag, got %d", len(active))
 	}
@@ -90,10 +91,10 @@ func TestUserTag_SoftDelete_Manual(t *testing.T) {
 	// Soft-delete it (manual DeletedAt, not gorm.DeletedAt).
 	now := time.Now()
 	db.Model(&UserTag{}).Where("uid = ? AND tag = ?", "alice", "verified").
-		Update("deleted_at", now)
+		Update("deletedAt", now)
 
 	// Active query should now return 0.
-	db.Where("uid = ? AND deleted_at IS NULL", "alice").Find(&active)
+	db.Where("uid = ? AND "+ColDeletedAt+" IS NULL", "alice").Find(&active)
 	if len(active) != 0 {
 		t.Fatalf("expected 0 active after soft-delete, got %d", len(active))
 	}
@@ -119,7 +120,7 @@ func TestUserTag_AuditOrderByCreatedAt(t *testing.T) {
 	db.Create(&UserTag{UID: "bob", Tag: "t2", Memo: "second"})
 
 	var all []UserTag
-	db.Where("uid = ?", "bob").Order("created_at ASC").Find(&all)
+	db.Where("uid = ?", "bob").Order(ColCreatedAt + " ASC").Find(&all)
 	if len(all) != 2 {
 		t.Fatalf("expected 2, got %d", len(all))
 	}
@@ -128,15 +129,86 @@ func TestUserTag_AuditOrderByCreatedAt(t *testing.T) {
 	}
 }
 
+// TestTableName pins the legacy table names (#67): Sequelize pluralises the
+// model names user/tag/usertag, so the tables are users/tags/usertags.
 func TestTableName(t *testing.T) {
-	if (User{}).TableName() != "user" {
-		t.Error("User table should be 'user'")
+	if (User{}).TableName() != "users" {
+		t.Error("User table should be 'users'")
 	}
-	if (Tag{}).TableName() != "tag" {
-		t.Error("Tag table should be 'tag'")
+	if (Tag{}).TableName() != "tags" {
+		t.Error("Tag table should be 'tags'")
 	}
-	if (UserTag{}).TableName() != "usertag" {
-		t.Error("UserTag table should be 'usertag'")
+	if (UserTag{}).TableName() != "usertags" {
+		t.Error("UserTag table should be 'usertags'")
+	}
+}
+
+// TestColumnNamesMatchLegacySchema pins the physical column names: the legacy
+// tables use Sequelize's camelCase timestamps and the raw SQL fragments in the
+// handlers depend on them.
+func TestColumnNamesMatchLegacySchema(t *testing.T) {
+	db := freshDB(t)
+	cases := []struct {
+		model interface{}
+		want  []string
+	}{
+		{&User{}, []string{"account", "email", "phone", "createdAt", "updatedAt"}},
+		{&Tag{}, []string{"name", "description", "createdAt", "updatedAt"}},
+		{&UserTag{}, []string{"id", "uid", "tag", "deletedAt", "memo", "createdAt", "updatedAt"}},
+	}
+	for _, c := range cases {
+		cols, err := db.Migrator().ColumnTypes(c.model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]string, 0, len(cols))
+		for _, col := range cols {
+			got = append(got, col.Name())
+		}
+		if strings.Join(got, ",") != strings.Join(c.want, ",") {
+			t.Errorf("%T columns = %v, want %v", c.model, got, c.want)
+		}
+	}
+}
+
+// TestTimestampsManagedByGORM: the legacy createdAt/updatedAt columns are NOT
+// NULL without a server default, so every write has to supply them.
+func TestTimestampsManagedByGORM(t *testing.T) {
+	db := freshDB(t)
+
+	bob := User{Account: "bob"}
+	if err := db.Create(&bob).Error; err != nil {
+		t.Fatal(err)
+	}
+	if bob.CreatedAt.IsZero() || bob.UpdatedAt.IsZero() {
+		t.Fatalf("Create should set both timestamps: %+v", bob)
+	}
+	before := bob.UpdatedAt
+	time.Sleep(5 * time.Millisecond)
+	email := "bob@example.com"
+	if err := db.Model(&bob).Updates(map[string]any{"email": email}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var got User
+	db.First(&got, "account = ?", "bob")
+	if !got.UpdatedAt.After(before) {
+		t.Fatalf("Updates should bump updatedAt: before %v, after %v", before, got.UpdatedAt)
+	}
+
+	tag := Tag{Name: "t", Description: "d"}
+	if err := db.Create(&tag).Error; err != nil {
+		t.Fatal(err)
+	}
+	if tag.CreatedAt.IsZero() || tag.UpdatedAt.IsZero() {
+		t.Fatalf("Create should set both timestamps: %+v", tag)
+	}
+
+	ut := UserTag{UID: "bob", Tag: "t", Memo: "m"}
+	if err := db.Create(&ut).Error; err != nil {
+		t.Fatal(err)
+	}
+	if ut.ID == 0 || ut.CreatedAt.IsZero() || ut.UpdatedAt.IsZero() {
+		t.Fatalf("Create should set id and both timestamps: %+v", ut)
 	}
 }
 
