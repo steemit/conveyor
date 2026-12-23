@@ -10,6 +10,50 @@ Additional docs may be found here:
 - [user-data/README.md](./user-data/README.md)
 
 
+Database schema
+---------------
+
+User data and tags live in three PostgreSQL tables: `users`, `tags` and
+`usertags`. Their layout is the one Sequelize created for the original
+TypeScript version (`src/database.ts` on the `legacy` branch), and the Go
+version treats it as the contract: column names are camelCase
+(`"createdAt"`, `"updatedAt"`, `"deletedAt"`) and string columns are
+`VARCHAR(255)`.
+
+On start the service only creates tables that do not exist yet. It never
+alters existing ones — `gorm.AutoMigrate` is deliberately not used (see the
+notes in `internal/models/models.go`) — so schema changes ship as explicit
+migrations.
+
+Go builds that include #46 create and use singular tables (`user`, `tag`,
+`usertag`) instead. Upgrading such a deployment to this version switches it
+to `users` / `tags` / `usertags`; rows written to the singular tables are not
+moved automatically. If the database has them, merge them once, after the
+upgrade and while writes are paused:
+
+```sql
+INSERT INTO "users" ("account", "email", "phone", "createdAt", "updatedAt")
+SELECT "account", "email", "phone", now(), now() FROM "user" ON CONFLICT DO NOTHING;
+
+INSERT INTO "tags" ("name", "description", "createdAt", "updatedAt")
+SELECT "name", "description", now(), now() FROM "tag" ON CONFLICT DO NOTHING;
+
+INSERT INTO "usertags" ("uid", "tag", "memo", "deletedAt", "createdAt", "updatedAt")
+SELECT s."uid", s."tag", s."memo", s."deleted_at", s."created_at", s."created_at"
+  FROM "usertag" s
+ WHERE NOT EXISTS (
+   SELECT 1 FROM "usertags" t
+    WHERE t."uid" = s."uid" AND t."tag" = s."tag" AND t."deletedAt" IS NOT DISTINCT FROM s."deleted_at"
+ );
+```
+
+The statements are idempotent and can be rerun. `usertags.id` is not carried
+over: the sequence assigns it, because ids from the singular table collide
+with legacy ones. `ON CONFLICT DO NOTHING` skips users whose account, email
+or phone already exists in `users`; on a database that also holds legacy
+rows, review those beforehand.
+
+
 Feature flags
 -------------
 

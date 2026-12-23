@@ -17,6 +17,14 @@ import (
 
 var tagPattern = regexp.MustCompile(`^[a-z0-9_]+$`)
 
+// Raw SQL fragments for the soft-delete column. The legacy column is the
+// camelCase "deletedAt" (quoted in models.ColDeletedAt); unquoted camelCase
+// would be folded to lower case by PostgreSQL and match nothing.
+var (
+	whereActiveFor = "uid = ? AND tag = ? AND " + models.ColDeletedAt + " IS NULL"
+	whereActive    = models.ColDeletedAt + " IS NULL"
+)
+
 // Tags holds the dependencies for tag operations.
 type Tags struct {
 	db        *gorm.DB
@@ -115,7 +123,7 @@ func (t *Tags) assignTag(ctx *jsonrpc.Context, req *jsonrpc.Request) (any, error
 	// Check for existing active assignment (idempotent).
 	var count int64
 	t.db.WithContext(req.Ctx).Model(&models.UserTag{}).
-		Where("uid = ? AND tag = ? AND deleted_at IS NULL", p.UID, p.Tag).Count(&count)
+		Where(whereActiveFor, p.UID, p.Tag).Count(&count)
 	if count > 0 {
 		return []string{}, nil // idempotent: already assigned
 	}
@@ -146,8 +154,8 @@ func (t *Tags) unassignTag(ctx *jsonrpc.Context, req *jsonrpc.Request) (any, err
 
 	now := time.Now()
 	t.db.WithContext(req.Ctx).Model(&models.UserTag{}).
-		Where("uid = ? AND tag = ? AND deleted_at IS NULL", p.UID, p.Tag).
-		Update("deleted_at", now)
+		Where(whereActiveFor, p.UID, p.Tag).
+		Update("deletedAt", now)
 
 	return map[string]any{}, nil
 }
@@ -188,7 +196,7 @@ func (t *Tags) getUsersByTags(ctx *jsonrpc.Context, req *jsonrpc.Request) (any, 
 	// Query active UserTags matching any of the tags.
 	var userTags []models.UserTag
 	t.db.WithContext(req.Ctx).
-		Where("tag IN ? AND deleted_at IS NULL", tags).
+		Where("tag IN ? AND "+whereActive, tags).
 		Find(&userTags)
 
 	// Build uid → taglist map, then find uids with ALL tags (intersection).
@@ -244,14 +252,14 @@ func (t *Tags) getTagsForUser(ctx *jsonrpc.Context, req *jsonrpc.Request) (any, 
 
 	if p.Audit {
 		var userTags []models.UserTag
-		t.db.WithContext(req.Ctx).Where("uid = ?", p.UID).Order("created_at ASC").Find(&userTags)
+		t.db.WithContext(req.Ctx).Where("uid = ?", p.UID).Order(models.ColCreatedAt + " ASC").Find(&userTags)
 		// Return full records.
 		result := make([]map[string]any, len(userTags))
 		for i, ut := range userTags {
 			m := map[string]any{
-				"uid":   ut.UID,
-				"tag":   ut.Tag,
-				"memo":  ut.Memo,
+				"uid":  ut.UID,
+				"tag":  ut.Tag,
+				"memo": ut.Memo,
 			}
 			if ut.DeletedAt != nil {
 				m["deletedAt"] = ut.DeletedAt
@@ -264,7 +272,7 @@ func (t *Tags) getTagsForUser(ctx *jsonrpc.Context, req *jsonrpc.Request) (any, 
 
 	// Non-audit: return active tag names only, sorted.
 	var userTags []models.UserTag
-	t.db.WithContext(req.Ctx).Where("uid = ? AND deleted_at IS NULL", p.UID).Find(&userTags)
+	t.db.WithContext(req.Ctx).Where("uid = ? AND "+whereActive, p.UID).Find(&userTags)
 	tags := make([]string, len(userTags))
 	for i, ut := range userTags {
 		tags[i] = ut.Tag
