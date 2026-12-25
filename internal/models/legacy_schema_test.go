@@ -120,11 +120,12 @@ CREATE TABLE "usertag" ("id" SERIAL PRIMARY KEY, "uid" text NOT NULL, "tag" text
 INSERT INTO "usertag" ("uid", "tag", "memo", "created_at")
   VALUES ('carol', 'accepted_tos', 'm', now()), ('carol', 'accepted_tos_20180614', 'm', now())`
 
-// TestLegacyPostgres_UpgradeFromSingularTables covers a database created by a
-// Go build that still had the singular tables: booting the fixed version
-// leaves them untouched and creates the legacy-shaped tables next to them,
-// and the migration documented in README.md moves the rows across.
-func TestLegacyPostgres_UpgradeFromSingularTables(t *testing.T) {
+// mixedDatabase starts from the legacy schema, swaps the three legacy tables
+// for the singular ones a Go build with the table-name bug (#67) creates, and
+// boots the fixed version next to them. It returns the column layout the
+// legacy tables had before the swap.
+func mixedDatabase(t *testing.T) (*gorm.DB, []columnRow) {
+	t.Helper()
 	db, _ := modelstest.LegacyPostgres(t)
 	legacy := columnLayout(t, db)
 	for _, stmt := range []string{`DROP TABLE "usertags", "tags", "users" CASCADE`, singularSchema} {
@@ -139,9 +140,30 @@ func TestLegacyPostgres_UpgradeFromSingularTables(t *testing.T) {
 		             WHERE table_schema = 'public' AND table_name IN (` + names + `)`).Scan(&count)
 		return count
 	}
-	if singular, legacy := tables(`'user','tag','usertag'`), tables(`'users','tags','usertags'`); singular != 3 || legacy != 3 {
-		t.Fatalf("expected both sets of tables, got %d singular and %d legacy", singular, legacy)
+	if singular, legacyTables := tables(`'user','tag','usertag'`), tables(`'users','tags','usertags'`); singular != 3 || legacyTables != 3 {
+		t.Fatalf("expected both sets of tables, got %d singular and %d legacy", singular, legacyTables)
 	}
+	return fixed, legacy
+}
+
+// runReadmeMigration runs the migration documented in README.md twice: it is
+// documented as idempotent.
+func runReadmeMigration(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	migration := readmeMigration(t)
+	for run := 1; run <= 2; run++ {
+		if err := db.Exec(migration).Error; err != nil {
+			t.Fatalf("README migration, run %d: %v", run, err)
+		}
+	}
+}
+
+// TestLegacyPostgres_UpgradeFromSingularTables covers a database created by a
+// Go build that still had the singular tables: booting the fixed version
+// leaves them untouched and creates the legacy-shaped tables next to them,
+// and the migration documented in README.md moves the rows across.
+func TestLegacyPostgres_UpgradeFromSingularTables(t *testing.T) {
+	fixed, legacy := mixedDatabase(t)
 
 	// The tables the Go version creates have the legacy column layout, so a
 	// fresh deployment behaves like one created by the TypeScript version.
@@ -151,12 +173,7 @@ func TestLegacyPostgres_UpgradeFromSingularTables(t *testing.T) {
 		t.Fatalf("Go-created tables should have the legacy column layout:\n legacy: %v\n fresh:  %v", legacy, fresh)
 	}
 
-	migration := readmeMigration(t)
-	for run := 1; run <= 2; run++ {
-		if err := fixed.Exec(migration).Error; err != nil {
-			t.Fatalf("README migration, run %d: %v", run, err)
-		}
-	}
+	runReadmeMigration(t, fixed)
 	count := func(table string) (n int64) {
 		fixed.Table(table).Count(&n)
 		return n
@@ -167,6 +184,92 @@ func TestLegacyPostgres_UpgradeFromSingularTables(t *testing.T) {
 	var carol models.User
 	if err := fixed.First(&carol, "account = ?", "carol").Error; err != nil {
 		t.Fatalf("migrated row not readable through the models: %v", err)
+	}
+}
+
+// TestLegacyPostgres_MigrationMarksCollidingAddress: a legacy row keeps its
+// address, and an account from "user" that collides with it is merged with the
+// marker appended instead of being dropped. A colliding phone number is
+// stored as NULL.
+func TestLegacyPostgres_MigrationMarksCollidingAddress(t *testing.T) {
+	fixed, _ := mixedDatabase(t)
+	for _, stmt := range []string{
+		// erin owns carol's address, frank owns dave's phone number.
+		`INSERT INTO "users" ("account", "email", "createdAt", "updatedAt") VALUES ('erin', 'carol@example.com', now(), now())`,
+		`INSERT INTO "users" ("account", "phone", "createdAt", "updatedAt") VALUES ('frank', '+15550001111', now(), now())`,
+		`UPDATE "user" SET "phone" = '+15550001111' WHERE "account" = 'dave'`,
+	} {
+		if err := fixed.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runReadmeMigration(t, fixed)
+
+	var users int64
+	fixed.Table("users").Count(&users)
+	if users != 4 {
+		t.Fatalf("expected the 2 legacy and the 2 migrated accounts in users, got %d rows", users)
+	}
+	email := func(account string) string {
+		t.Helper()
+		var row models.User
+		if err := fixed.First(&row, "account = ?", account).Error; err != nil {
+			t.Fatal(err)
+		}
+		if row.Email == nil {
+			return ""
+		}
+		return *row.Email
+	}
+	if got := email("carol"); got != "carol@example.com__issue67" {
+		t.Fatalf("colliding address should carry the marker, got %q", got)
+	}
+	if got := email("erin"); got != "carol@example.com" {
+		t.Fatalf("the legacy owner must keep its address, got %q", got)
+	}
+	if got := email("dave"); got != "dave@example.com" {
+		t.Fatalf("a non-colliding address must be kept as is, got %q", got)
+	}
+
+	var dave, frank models.User
+	if err := fixed.First(&dave, "account = ?", "dave").Error; err != nil {
+		t.Fatal(err)
+	}
+	if dave.Phone != nil {
+		t.Fatalf("a colliding phone number should be stored as NULL, got %q", *dave.Phone)
+	}
+	if err := fixed.First(&frank, "account = ?", "frank").Error; err != nil {
+		t.Fatal(err)
+	}
+	if frank.Phone == nil || *frank.Phone != "+15550001111" {
+		t.Fatalf("the legacy owner must keep its phone number, got %v", frank.Phone)
+	}
+}
+
+// TestLegacyPostgres_MigrationRefusesAmbiguousMarker: when the marked address
+// is already taken, the documented migration fails before writing anything,
+// so no account is silently skipped.
+func TestLegacyPostgres_MigrationRefusesAmbiguousMarker(t *testing.T) {
+	fixed, _ := mixedDatabase(t)
+	for _, stmt := range []string{
+		`INSERT INTO "users" ("account", "email", "createdAt", "updatedAt") VALUES ('erin', 'carol@example.com', now(), now())`,
+		`INSERT INTO "users" ("account", "email", "createdAt", "updatedAt") VALUES ('frank', 'carol@example.com__issue67', now(), now())`,
+	} {
+		if err := fixed.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err := fixed.Exec(readmeMigration(t)).Error
+	if err == nil || !strings.Contains(err.Error(), "__issue67") {
+		t.Fatalf("expected the migration to refuse the ambiguous marker, got %v", err)
+	}
+	// dave would have merged on his own; the whole run is rejected.
+	var users int64
+	fixed.Table("users").Count(&users)
+	if users != 2 {
+		t.Fatalf("a refused migration must not write anything, users has %d rows", users)
 	}
 }
 

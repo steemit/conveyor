@@ -32,8 +32,35 @@ moved automatically. If the database has them, merge them once, after the
 upgrade and while writes are paused:
 
 ```sql
+DO $$
+DECLARE n int;
+BEGIN
+    -- Fail before anything is written if the marker cannot be applied cleanly.
+    SELECT count(*) INTO n
+      FROM "user" s
+     WHERE NOT EXISTS (SELECT 1 FROM "users" u WHERE u."account" = s."account")
+       AND EXISTS (SELECT 1 FROM "users" o WHERE o."email" = s."email")
+       AND (length(s."email") + length('__issue67') > 255
+            OR EXISTS (SELECT 1 FROM "users" o WHERE o."email" = s."email" || '__issue67')
+            OR EXISTS (SELECT 1 FROM "user" b
+                        WHERE b."email" = s."email" || '__issue67' AND b."account" <> s."account"));
+    IF n > 0 THEN
+        RAISE EXCEPTION '% account(s) cannot be merged: the address with __issue67 appended would be too long or not unique', n;
+    END IF;
+END $$;
+
 INSERT INTO "users" ("account", "email", "phone", "createdAt", "updatedAt")
-SELECT "account", "email", "phone", now(), now() FROM "user" ON CONFLICT DO NOTHING;
+SELECT s."account",
+       CASE WHEN s."email" IS NULL THEN NULL
+            WHEN EXISTS (SELECT 1 FROM "users" o WHERE o."email" = s."email")
+                 THEN s."email" || '__issue67'
+            ELSE s."email" END,
+       CASE WHEN s."phone" IS NULL THEN NULL
+            WHEN EXISTS (SELECT 1 FROM "users" o WHERE o."phone" = s."phone") THEN NULL
+            ELSE s."phone" END,
+       now(), now()
+  FROM "user" s
+ WHERE NOT EXISTS (SELECT 1 FROM "users" u WHERE u."account" = s."account");
 
 INSERT INTO "tags" ("name", "description", "createdAt", "updatedAt")
 SELECT "name", "description", now(), now() FROM "tag" ON CONFLICT DO NOTHING;
@@ -49,9 +76,19 @@ SELECT s."uid", s."tag", s."memo", s."deleted_at", s."created_at", s."created_at
 
 The statements are idempotent and can be rerun. `usertags.id` is not carried
 over: the sequence assigns it, because ids from the singular table collide
-with legacy ones. `ON CONFLICT DO NOTHING` skips users whose account, email
-or phone already exists in `users`; on a database that also holds legacy
-rows, review those beforehand.
+with legacy ones.
+
+No account is silently dropped. Accounts are selected with `NOT EXISTS`, so
+an account that is already in `users` is skipped and nothing else is. The
+legacy row keeps its address: an account from `user` whose e-mail address
+collides with it is stored with the marker `__issue67` appended, so the value
+stays unique, is recognisable as a marked record and remains traceable to the
+original address. A colliding phone number is stored as NULL. The `DO` block
+makes the whole merge fail before anything is written when the marker could
+not be applied cleanly — the marked address would be longer than
+`VARCHAR(255)`, already exists in `users`, or would be produced twice. When
+adopting this for another deployment, pick a marker that cannot occur in a
+real address.
 
 
 Feature flags
